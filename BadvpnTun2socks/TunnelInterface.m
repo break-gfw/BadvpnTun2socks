@@ -99,19 +99,22 @@ NSString *const kTun2SocksStoppedNotification = @"kTun2SocksStoppedNotification"
     }
 }
 
-- (NSError*)startTun2Socks:(NSString*)serverAddress serverPort:(int)serverPort withPacketTunnelFlow:(NEPacketTunnelFlow*)packetFlow {
-    if (packetFlow == nil || serverPort <= 0 || serverPort > 65535) {
-        NSDictionary* info = @{ NSLocalizedDescriptionKey : @"TunnelFlow can't be nil and serverPort must be in the range 1-65535." };
+- (NSError*)startTun2Socks:(NSString*)socks5URL withPacketTunnelFlow:(NEPacketTunnelFlow*)packetFlow {
+    if (packetFlow == nil) {
+        NSDictionary* info = @{ NSLocalizedDescriptionKey : @"TunnelFlow can't be nil." };
         return [NSError errorWithDomain:kTunnelInterfaceErrorDomain code:1 userInfo:info];
     }
-    NSString* normalizedAddress =
-        [[serverAddress stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] copy];
-    if (normalizedAddress.length == 0) {
-        NSDictionary* info = @{ NSLocalizedDescriptionKey : @"SOCKS server address can't be nil or empty." };
+    NSString* normalizedURL =
+        [[socks5URL stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] copy];
+    NSURLComponents* components = [NSURLComponents componentsWithString:normalizedURL];
+    NSString* scheme = components.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"socks5"] || components.host.length == 0 ||
+        components.port == nil || components.port.integerValue <= 0 || components.port.integerValue > 65535) {
+        NSDictionary* info = @{ NSLocalizedDescriptionKey : @"SOCKS5 URL must use socks5://host:port format." };
         return [NSError errorWithDomain:kTunnelInterfaceErrorDomain code:1 userInfo:info];
     }
-    if ([normalizedAddress lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 1000) {
-        NSDictionary* info = @{ NSLocalizedDescriptionKey : @"SOCKS server address is too long." };
+    if ([normalizedURL lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 1000) {
+        NSDictionary* info = @{ NSLocalizedDescriptionKey : @"SOCKS5 URL is too long." };
         return [NSError errorWithDomain:kTunnelInterfaceErrorDomain code:1 userInfo:info];
     }
 
@@ -133,7 +136,7 @@ NSString *const kTun2SocksStoppedNotification = @"kTun2SocksStoppedNotification"
         _tunnelStarted = NO;
     }
 
-    dispatch_async(_tunnelQueue, ^{ [self _startTun2Socks:normalizedAddress serverPort:serverPort]; });
+    dispatch_async(_tunnelQueue, ^{ [self _startTun2Socks:normalizedURL]; });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
         dispatch_get_main_queue(), ^{ [self processPackets]; });
     return nil;
@@ -287,8 +290,9 @@ void _write_tunnel(uint8_t* data, int data_len, void* ctx) {
     [selfInCb writePacket:[NSData dataWithBytes:data length:(NSUInteger)data_len]];
 }
 
-- (void)_startTun2Socks:(NSString*)socksServerAddress serverPort:(int)socksServerPort {
-    NSString* address = socksServerAddress;
+- (void)_startTun2Socks:(NSString*)socks5URL {
+    NSURLComponents* components = [NSURLComponents componentsWithString:socks5URL];
+    NSString* address = components.host;
     if ([address hasPrefix:@"["] && [address hasSuffix:@"]"] && address.length >= 2) {
         address = [address substringWithRange:NSMakeRange(1, address.length - 2)];
     }
@@ -303,6 +307,11 @@ void _write_tunnel(uint8_t* data, int data_len, void* ctx) {
         [[NSNotificationCenter defaultCenter] postNotificationName:kTun2SocksStoppedNotification object:nil];
         return;
     }
+    int socksServerPort = components.port.intValue;
+    NSString* username = components.percentEncodedUser ?
+        [components.percentEncodedUser stringByRemovingPercentEncoding] : nil;
+    NSString* password = components.percentEncodedPassword ?
+        [components.percentEncodedPassword stringByRemovingPercentEncoding] : nil;
     BOOL isIPv6 = [address containsString:@":"];
     char socks_server[1058];
     if (isIPv6) {
@@ -315,8 +324,29 @@ void _write_tunnel(uint8_t* data, int data_len, void* ctx) {
 #else
     char* log_lvel = "none";
 #endif
-    char* argv[] = { "tun2socks", "--netif-ipaddr", "192.0.2.4", "--netif-netmask", "255.255.255.0",
-        "--netif-ip6addr", "2001:db8::1", "--loglevel", log_lvel, "--socks-server-addr", socks_server };
+    char* usernameCString = username.length > 0 ? (char*)username.UTF8String : NULL;
+    char* passwordCString = password.length > 0 ? (char*)password.UTF8String : NULL;
+    char* argv[16];
+    int argc = 0;
+    argv[argc++] = "tun2socks";
+    argv[argc++] = "--netif-ipaddr";
+    argv[argc++] = "192.0.2.4";
+    argv[argc++] = "--netif-netmask";
+    argv[argc++] = "255.255.255.0";
+    argv[argc++] = "--netif-ip6addr";
+    argv[argc++] = "2001:db8::1";
+    argv[argc++] = "--loglevel";
+    argv[argc++] = log_lvel;
+    argv[argc++] = "--socks-server-addr";
+    argv[argc++] = socks_server;
+    if (usernameCString) {
+        argv[argc++] = "--username";
+        argv[argc++] = usernameCString;
+    }
+    if (passwordCString) {
+        argv[argc++] = "--password";
+        argv[argc++] = passwordCString;
+    }
 
     @synchronized(self) {
         if (_isStopping) {
@@ -327,7 +357,7 @@ void _write_tunnel(uint8_t* data, int data_len, void* ctx) {
         }
         _tunnelStarted = YES;
     }
-    tun2socks_main(sizeof(argv) / sizeof(argv[0]), argv, _readFd, TunnelMTU, _write_tunnel, (__bridge void*)(self));
+    tun2socks_main(argc, argv, _readFd, TunnelMTU, _write_tunnel, (__bridge void*)(self));
 
     @synchronized(self) {
         _tunnelStarted = NO;

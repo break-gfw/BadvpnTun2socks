@@ -13,8 +13,7 @@ BadvpnTun2socks for iOS Xcode project
 
 ```objc
     NSError* error2 = [[TunnelInterface sharedInterface]
-        startTun2Socks:@"127.0.0.1"
-        serverPort:(int)self->_s5_port
+        startTun2Socks:@"socks5://username:password@127.0.0.1:1080"
         withPacketTunnelFlow:self.packetFlow];
     if (error2) {
         completionHandler(error2);
@@ -36,8 +35,7 @@ import NetworkExtension
 
 let interface = TunnelInterface.shared()
 if let error = interface.start(
-    serverAddress: "127.0.0.1",
-    serverPort: Int32(socksServerPort),
+    socks5URL: "socks5://username:password@127.0.0.1:1080",
     packetTunnelFlow: packetFlow
 ) {
     print(error.localizedDescription)
